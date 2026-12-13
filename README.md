@@ -1,199 +1,153 @@
-# RAG Practice
+# Open-Source RAG Pipeline
 
-A modular RAG (Retrieval-Augmented Generation) pipeline built entirely with open source tools. Demonstrates the full RAG lifecycle — chunking a PDF, generating vector embeddings, similarity search, and LLM-backed answer generation — with clear separation between stages so each can be tested and understood independently. The project also doubles as a reference for good Python dev practices: isolated environments, linting, type checking, automated tests with coverage gates, and CI.
+**Ask questions about any PDF, fully locally: open-source embeddings, FAISS vector search and a local LLM. No paid API, no external service.**
 
-## Pipeline Overview
+A modular Retrieval-Augmented Generation (RAG) pipeline where each stage (chunking, embedding, retrieval, generation) is isolated, testable and runnable on its own. It can be used from the command line, through a FastAPI server or in a Streamlit web UI.
 
+It is also a template for production-grade Python: reproducible environments with `uv`, automation with `nox`, Ruff and mypy checks, 80% test-coverage gate and CI on every pull request.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    subgraph Ingestion["Ingestion (offline)"]
+        A[📄 PDF] -->|pdfplumber<br/>500-word chunks, 10% overlap| B[Chunks JSON]
+        B -->|Sentence Transformers<br/>bge-small-en-v1.5| C[(FAISS index)]
+    end
+
+    subgraph Query["Query (online)"]
+        Q[❓ Question] -->|same embedding model| E[Query vector]
+        E -->|cosine similarity<br/>top-3| C
+        C --> F[Retrieved passages]
+        F --> G[Prompt with context]
+        Q --> G
+        G -->|Phi-3-mini, local| H[✅ Answer]
+    end
+
+    subgraph Interfaces
+        I1[CLI]
+        I2[FastAPI]
+        I3[Streamlit UI]
+    end
+
+    Interfaces -.-> Q
 ```
-PDF Document ─[chunking]─> JSON Chunks ─[embeddings]─> FAISS Index ─[retrieval]─> Top-K Chunks ─[generation]─> LLM Answer
-```
 
-Four isolated stages, each producing an artifact consumed by the next:
+| Stage | What it does | Tooling |
+|---|---|---|
+| **Chunking** | Extracts text page by page and splits it into overlapping word chunks, keeping page metadata | `pdfplumber` |
+| **Embedding** | Encodes chunks into L2-normalized vectors and stores them in a FAISS index on disk | `sentence-transformers` (`BAAI/bge-small-en-v1.5`), `faiss-cpu` |
+| **Retrieval** | Embeds the question with the same model and returns the top-3 most similar chunks | FAISS `IndexFlatIP` (cosine similarity) |
+| **Generation** | Builds a prompt from the retrieved context and generates the answer locally | `transformers` (`microsoft/Phi-3-mini-4k-instruct`) |
 
-| Stage | Input | Output | Command |
-|-------|-------|--------|---------|
-| **Chunking** | PDF file | `generated_chunks.json` | `uv run chunk_pdf` |
-| **Embeddings** | `generated_chunks.json` | `index.faiss` | `uv run build_embeddings` |
-| **Retrieval** | FAISS index + chunks JSON | Terminal results | `uv run python -m src.pipeline.retrieval --prompt "..."` |
-| **Generation** | Retrieved chunks + prompt | LLM-generated answer | `uv run python -m src.pipeline.generation --prompt "..."` |
+---
 
-Retrieval and generation are also exposed over HTTP via a small FastAPI server — see [Local Server](#local-server-fastapi) — and through a browser UI, see [Streamlit UI](#streamlit-ui).
+## Quick start
 
-## Why `uv`
-
-https://github.com/astral-sh/uv is a fast Python package and environment manager. This project uses uv to manage dependencies, create isolated environments, and run commands reproducibly without requiring global package installations.
-
-## Automation with Nox
-
-[Nox](https://nox.thea.codes/) is used to automate environment setup, linting, typing, tests, and the pipeline itself in isolated, reproducible environments.
-
-### Sessions
-
-Defined in [`noxfile.py`](noxfile.py):
-
-- **`dev`** — Creates/updates the project virtualenv with all dependencies (`uv sync --all-extras --all-groups`). Run this first.
-- **`etl_pipeline`** — Runs `chunk_pdf` followed by `build_embeddings`, producing the chunks JSON and the FAISS index in one go.
-- **`web_server`** — Serves the FastAPI application locally.
-- **`ui`** — Serves the Streamlit UI locally.
-- **`format`** — Checks import sorting and formatting with Ruff.
-- **`lint`** — Runs Ruff lint checks and writes a JUnit/HTML report to `.reports/linter/`.
-- **`typing`** — Runs `mypy` over `src`.
-- **`test`** — Runs the test suite with `pytest` + `coverage`, writing reports to `.reports/pytest/` and `.reports/coverage/`.
-- **`lock`** — Upgrades `uv.lock`.
-
-Each nox session runs in its own isolated virtual environment under `.nox/`, ensuring a clean and reproducible execution environment. The project's main virtual environment is managed separately in `.venv`, created by the `dev` session.
-
-Running `nox` without arguments runs every session in the file above in order. In practice you'll usually run sessions individually:
+**Prerequisites:** [uv](https://docs.astral.sh/uv/getting-started/installation/) and [nox](https://nox.thea.codes/). Python 3.12 is installed by uv automatically.
 
 ```bash
-nox -s dev           # sync environment (run this first)
-nox -s etl_pipeline  # chunk the PDF and build the FAISS index
-nox -s web_server    # serve the FastAPI endpoints
-nox -s ui            # serve the Streamlit UI
-nox -s format        # check formatting/import order
-nox -s lint          # lint with Ruff
-nox -s typing        # type-check with mypy
-nox -s test          # run tests with coverage
-```
-
-These same `format` / `lint` / `typing` / `test` sessions run in CI on every pull request — see [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
-
-## Folder Structure
-
-```
-├── pyproject.toml               # Project config, dependencies, CLI entry points
-├── noxfile.py                   # Automation sessions
-├── uv.lock                      # Locked dependency tree
-├── .python-version              # Python version pinning
-├── .github/workflows/ci.yml     # CI: format, lint, typing, test on every PR
-├── src/
-│   ├── pipeline/                # Thin CLI entry points that wire up the func builders
-│   │   ├── chunking.py          #   PDF -> JSON chunks
-│   │   ├── embedding.py         #   chunks -> FAISS index
-│   │   ├── retrieval.py         #   query the FAISS index
-│   │   └── generation.py        #   retrieve + generate an LLM answer
-│   ├── func/                    # Reusable builder classes containing all core logic
-│   │   ├── chunking_builder.py  #   PDF text extraction + word-level chunking
-│   │   ├── embedding_builder.py #   embedding generation + FAISS index building
-│   │   ├── retriever_builder.py #   similarity search against the index
-│   │   └── generator_builder.py #   RAG prompt assembly + local LLM generation
-│   ├── tools/
-│   │   └── file_finder.py       # Locates the PDF/JSON/FAISS files in supporting_files/
-│   ├── local_server/
-│   │   └── web_server.py        # FastAPI app exposing /rag/retrieval and /rag/generate
-│   ├── local_ui/
-│   │   ├── app.py               # Streamlit front end (upload a PDF, ask a question)
-│   │   └── pipeline.py          # Streamlit-free orchestration: ingest PDF, answer query
-│   └── tests/                   # pytest suite (unit tests for every module above)
-├── supporting_files/            # Place your PDF here; outputs land here too
-└── .nox/                        # Per-session virtualenvs (auto-generated by nox)
-```
-
-### Architecture
-
-- **`src/pipeline/`** — Thin CLI entry points that wire up the builders. `chunk_pdf` and `build_embeddings` are registered as console scripts in `pyproject.toml`; `retrieval` and `generation` are run as modules (`python -m ...`).
-- **`src/func/`** — Reusable builder classes containing all core logic. Importable by tests, the pipeline scripts, or the local server.
-- **`src/tools/`** — Small shared utilities, currently `file_finder.py`, which locates the single PDF/JSON/FAISS file in `supporting_files/` so no paths are hardcoded.
-- **`src/local_server/`** — Optional FastAPI server that exposes retrieval and generation over HTTP.
-- **`src/local_ui/`** — Optional Streamlit front end. `pipeline.py` holds the orchestration logic (kept free of Streamlit imports so it stays unit-testable), and `app.py` is the thin UI layer.
-- **`supporting_files/`** — The single data directory. Source PDF, generated chunk JSON, and the FAISS index all live here; each `file_finder` lookup expects exactly one file of its type in this folder.
-
-## How to Use
-
-### 1. Prerequisites
-
-Install `uv` (one-time) — see the [official install instructions](https://docs.astral.sh/uv/getting-started/installation/), e.g. on macOS/Linux:
-
-```bash
+# 1. Install the tools (once)
 curl -LsSf https://astral.sh/uv/install.sh | sh
-```
+uv tool install "nox[uv]"
 
-### 2. Add Your PDF
-
-Place a single PDF file in `supporting_files/`. `file_finder.get_pdf_file` expects exactly one `*.pdf` in that folder — it raises if none or more than one is found.
-
-### 3. Sync the Environment
-
-```bash
+# 2. Clone and set up the environment
+git clone https://github.com/leonardonery626/open_source_RAG.git
+cd open_source_RAG
 nox -s dev
 ```
 
-### 4. Run Chunking and Embeddings
+Then pick how you want to use it:
 
-```bash
-uv run chunk_pdf          # -> supporting_files/generated_chunks.json
-uv run build_embeddings   # -> supporting_files/index.faiss
-```
-
-Or run both via nox: `nox -s etl_pipeline`.
-
-### 5. Retrieve
-
-```bash
-uv run python -m src.pipeline.retrieval --prompt "write your prompt here"
-```
-
-Prints the top-3 most similar chunks (top-k is currently fixed via `RetrieverBuilder.top_k`, not a CLI flag).
-
-### 6. Generate an Answer
-
-```bash
-uv run python -m src.pipeline.generation --prompt "write your prompt here"
-```
-
-Retrieves context, builds a chat prompt, and generates an answer locally with `microsoft/Phi-3-mini-4k-instruct` via `transformers`. The model is downloaded and loaded into memory on first run, so expect a slower first invocation and a GPU is used automatically if `torch.cuda.is_available()`.
-
-## Local Server (FastAPI)
-
-`src/local_server/web_server.py` exposes the same retrieval and generation logic over HTTP:
-
-```bash
-uv run local_server
-```
-
-Starts a Uvicorn server at `http://127.0.0.1:8011` with two endpoints:
-
-- `POST /rag/retrieval` — body `{"prompt": "..."}`, returns the ranked list of retrieved chunks.
-- `POST /rag/generate` — body `{"prompt": "..."}`, returns `{"generated_answer": "..."}`.
-
-## Streamlit UI
-
-`src/local_ui/app.py` wraps the whole pipeline in a browser UI so you can upload a PDF and ask questions about it without touching the CLI:
+### Option A: web UI (easiest)
 
 ```bash
 nox -s ui
 ```
 
-Equivalently, `uv run streamlit run src/local_ui/app.py`. Streamlit opens at `http://localhost:8501`.
+Open `http://localhost:8501`, upload a PDF, ask a question. The app shows the retrieved passages (with page number and similarity score) and the generated answer.
 
-**Flow:**
-
-1. **Upload a PDF** — the file is written to `supporting_files/`, then chunked and embedded automatically. Because `file_finder` expects exactly one file of each type in that folder, uploading a new PDF first clears any existing `*.pdf`, `*.json`, and `*.faiss` artifacts. Uploading replaces the previous document rather than adding to it.
-2. **Ask a question** — the question box and *Ask* button stay disabled until a PDF has been indexed.
-3. **Read the results** — the retrieved passages are listed first (each expandable, with page number and similarity score), followed by the generated answer.
-
-**Notes:**
-
-- The Phi-3 generation model is imported lazily and cached with `@st.cache_resource`, so only the first question in a session pays the model-loading cost.
-- Retrieval runs once per question and its output is fed straight into the generator, avoiding a duplicate FAISS search.
-- The Streamlit-free logic in `src/local_ui/pipeline.py` is covered by `src/tests/unit/test_local_ui_pipeline.py`.
-
-## FAISS — Vector Similarity Search
-
-[FAISS](https://github.com/facebookresearch/faiss) (Facebook AI Similarity Search) is an open source library for efficient similarity search and clustering of dense vectors.
-
-In this pipeline:
-
-- **Index type**: `IndexFlatIP` (inner product). Since embeddings are L2-normalized, inner product is equivalent to cosine similarity, giving a natural similarity score between 0 and 1.
-- **Storage**: The index is serialized to disk as a single `.faiss` binary file — no database server needed.
-- **Search**: At query time, the user's prompt is embedded with the same `SentenceTransformer` model (`BAAI/bge-small-en-v1.5`), then FAISS finds the top-K nearest vectors in the index by brute-force exact search.
-
-## Testing & Quality Gates
-
-The test suite lives in `src/tests/` (unit tests under `src/tests/unit/`) and covers every builder, pipeline entry point, `file_finder`, and the FastAPI server. Run it with:
+### Option B: command line
 
 ```bash
-nox -s test
+# Put exactly one PDF in src/supporting_files/
+mkdir -p src/supporting_files && cp /path/to/your.pdf src/supporting_files/
+
+nox -s etl_pipeline   # chunk the PDF + build the FAISS index
+
+uv run python -m src.pipeline.retrieval  --prompt "your question"   # top-3 passages
+uv run python -m src.pipeline.generation --prompt "your question"   # full RAG answer
 ```
 
-Coverage is measured over `src` with a minimum threshold of 80% (`[tool.coverage.report] fail_under = 80` in `pyproject.toml`); `nox -s lint` and `nox -s typing` enforce Ruff and mypy respectively. All four checks (`format`, `lint`, `typing`, `test`) run automatically in CI on every pull request via [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+### Option C: REST API
+
+```bash
+nox -s web_server     # serves on http://127.0.0.1:8011
+```
+
+| Endpoint | Body | Returns |
+|---|---|---|
+| `POST /rag/retrieval` | `{"prompt": "..."}` | Ranked list of retrieved chunks |
+| `POST /rag/generate` | `{"prompt": "..."}` | `{"generated_answer": "..."}` |
+
+> **First run:** the Phi-3 model (~7 GB) is downloaded on the first generation call, so expect a slow start. A GPU is used automatically if available; CPU works but is slower.
+
+---
+
+## Design choices
+
+- **Everything local.** Embeddings, vector search and generation run on your machine: no API key, no cost per query, no data leaving the laptop.
+- **One stage, one artifact.** Each stage writes a file (`generated_chunks.json`, `index.faiss`) consumed by the next. Any stage can be rerun or inspected on its own.
+- **Logic separated from entry points.** Core logic lives in reusable builder classes (`src/func/`). The CLI, API and UI are thin layers on top, so all three share the same code.
+- **Exact cosine search.** Vectors are L2-normalized, so FAISS inner product equals cosine similarity. Brute-force search is exact and fast enough for single documents.
+- **Testable UI.** The Streamlit orchestration (`src/local_ui/pipeline.py`) has no Streamlit imports, so it is unit-tested like the rest.
+
+---
+
+## Development workflow
+
+All tasks run through `nox`, each in an isolated environment:
+
+| Command | Purpose |
+|---|---|
+| `nox -s dev` | Create / sync the project environment (run first) |
+| `nox -s etl_pipeline` | Chunk the PDF and build the FAISS index |
+| `nox -s ui` | Start the Streamlit UI |
+| `nox -s web_server` | Start the FastAPI server |
+| `nox -s format` | Check formatting and import order (Ruff) |
+| `nox -s lint` | Lint with Ruff, with JUnit/HTML reports |
+| `nox -s typing` | Static type checking (mypy) |
+| `nox -s test` | pytest with coverage (fails under 80%) |
+| `nox -s lock` | Upgrade `uv.lock` |
+
+`format`, `lint`, `typing` and `test` run in GitHub Actions on every pull request ([`ci.yml`](.github/workflows/ci.yml)).
+
+---
+
+## Project structure
+
+```
+src/
+├── func/            # Core logic: chunking, embedding, retrieval, generation builders
+├── pipeline/        # CLI entry points wiring the builders together
+├── local_server/    # FastAPI app (/rag/retrieval, /rag/generate)
+├── local_ui/        # Streamlit app + UI-free orchestration
+├── tools/           # File helpers (locates the PDF / JSON / FAISS files)
+├── supporting_files/  # Your PDF and generated artifacts (create it, not versioned)
+└── tests/unit/      # pytest suite covering every module
+noxfile.py           # Automation sessions
+pyproject.toml       # Dependencies, entry points, tool config
+```
+
+**Note:** the pipeline works on one document at a time. `src/supporting_files/` must hold exactly one PDF; uploading a new PDF in the UI replaces the previous one and its index.
+
+---
+
+## Roadmap
+
+- [ ] Configurable `top_k`, chunk size and models from the CLI
+- [ ] Multi-document support with metadata filtering
+- [ ] Retrieval and answer-quality evaluation on a test question set
+- [ ] Tracing and token / latency metrics per query
